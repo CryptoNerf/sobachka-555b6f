@@ -1,0 +1,74 @@
+name: Отправить звуки собачке
+
+on:
+  push:
+    branches: [main]
+    paths: ["my_sounds/**", "options.txt", "tools/**", ".github/workflows/publish.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# Залили несколько раз подряд — публикуем только последнее состояние.
+concurrency:
+  group: publish
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Проверить, что ключ добавлен
+        env:
+          KEY: ${{ secrets.SOBACHKA_PRIVATE_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::Нет секрета SOBACHKA_PRIVATE_KEY. Settings → Secrets and variables → Actions."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+
+      - name: Поставить ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg python3-cryptography >/dev/null
+
+      - uses: actions/configure-pages@v6
+        id: pages
+
+      - name: Забрать готовые звуки с сайта
+        env:
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
+        run: /usr/bin/python3 tools/restore_cache.py "$BASE_URL" .sobachka-cache
+
+      - name: Пережать, составить манифест и подписать
+        env:
+          KEY: ${{ secrets.SOBACHKA_PRIVATE_KEY }}
+        run: |
+          set -o pipefail
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/key.pem"
+          trap 'rm -f "$RUNNER_TEMP/key.pem"' EXIT
+          umask 022
+          mapfile -t OPTS < <(grep -v '^[[:space:]]*#' options.txt | tr -d '\r' | xargs -n1)
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          /usr/bin/python3 tools/publish.py --sounds my_sounds --out site \
+            --key "$RUNNER_TEMP/key.pem" "${OPTS[@]}" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Проверить так же, как проверит собачка
+        run: /usr/bin/python3 tools/verify_site.py --site site
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+      - uses: actions/deploy-pages@v5
+        id: deploy
